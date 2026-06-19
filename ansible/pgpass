@@ -1,0 +1,4 @@
+cat > ~/Desktop/devops_bot/ansible/pgpass << 'EOF'
+# Формат: hostname:port:database:user:password
+*:*:*:replicator:repl_pass
+EOF

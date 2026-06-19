@@ -1,0 +1,301 @@
+cat > ~/Desktop/devops_bot/ansible/playbook_tg_bot.yml << 'EOF'
+---
+- name: Deploy Telegram Bot with PostgreSQL Replication
+  hosts: all
+  become: yes
+  vars:
+    github_repo: "https://github.com/ваш_username/devops_bot.git"
+    branch: "docker"
+    bot_token: "8795991480:AAHpZNNoXQxAzDO5UMwAT3GAMVtA4Uetapc"
+    db_password: "app_pass"
+    replication_password: "repl_pass"
+
+  tasks:
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: Install common packages
+      apt:
+        name:
+          - git
+          - python3
+          - python3-pip
+          - python3-venv
+          - postgresql-client
+          - ntp
+        state: present
+
+- name: Configure PostgreSQL Master
+  hosts: master
+  become: yes
+  vars:
+    db_password: "app_pass"
+    replication_password: "repl_pass"
+  tasks:
+    - name: Install PostgreSQL
+      apt:
+        name:
+          - postgresql
+          - postgresql-contrib
+        state: present
+
+    - name: Start PostgreSQL
+      systemd:
+        name: postgresql
+        state: started
+        enabled: yes
+
+    - name: Copy pg_hba.conf
+      copy:
+        src: pg_hba.conf
+        dest: /etc/postgresql/15/main/pg_hba.conf
+        owner: postgres
+        group: postgres
+        mode: '0644'
+      notify: restart postgresql
+
+    - name: Configure postgresql.conf for master
+      template:
+        src: config-postgresql/postgresql.conf.j2
+        dest: /etc/postgresql/15/main/postgresql.conf
+        owner: postgres
+        group: postgres
+        mode: '0644'
+      vars:
+        server_role: "master"
+      notify: restart postgresql
+
+    - name: Create replication user
+      postgresql_user:
+        name: replicator
+        password: "{{ replication_password }}"
+        role_attr_flags: REPLICATION
+        state: present
+      become_user: postgres
+
+    - name: Create application database
+      postgresql_db:
+        name: testdb
+        state: present
+      become_user: postgres
+
+    - name: Create application user
+      postgresql_user:
+        name: app_user
+        password: "{{ db_password }}"
+        db: testdb
+        priv: ALL
+        state: present
+      become_user: postgres
+
+    - name: Create tables
+      postgresql_query:
+        db: testdb
+        query: |
+          CREATE TABLE IF NOT EXISTS users (
+            id SERIAL PRIMARY KEY,
+            name VARCHAR(100),
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+          );
+          CREATE TABLE IF NOT EXISTS found_emails (
+            id SERIAL PRIMARY KEY,
+            email VARCHAR(255) NOT NULL,
+            source_text TEXT,
+            found_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+          );
+          CREATE TABLE IF NOT EXISTS found_phones (
+            id SERIAL PRIMARY KEY,
+            phone VARCHAR(50) NOT NULL,
+            source_text TEXT,
+            found_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+          );
+      become_user: postgres
+
+  handlers:
+    - name: restart postgresql
+      systemd:
+        name: postgresql
+        state: restarted
+
+- name: Configure PostgreSQL Slave
+  hosts: slave
+  become: yes
+  vars:
+    master_ip: "{{ hostvars['master']['ansible_default_ipv4']['address'] }}"
+    replication_password: "repl_pass"
+  tasks:
+    - name: Install PostgreSQL
+      apt:
+        name:
+          - postgresql
+          - postgresql-contrib
+        state: present
+
+    - name: Stop PostgreSQL
+      systemd:
+        name: postgresql
+        state: stopped
+
+    - name: Clear data directory
+      file:
+        path: /var/lib/postgresql/15/main
+        state: absent
+
+    - name: Create data directory
+      file:
+        path: /var/lib/postgresql/15/main
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: '0700'
+
+    - name: Copy pgpass file
+      copy:
+        src: pgpass
+        dest: /var/lib/postgresql/.pgpass
+        owner: postgres
+        group: postgres
+        mode: '0600'
+
+    - name: Initialize replica from master
+      become_user: postgres
+      shell: |
+        pg_basebackup -h {{ master_ip }} -D /var/lib/postgresql/15/main -U replicator -v -P --wal-method=stream
+      environment:
+        PGPASSWORD: "{{ replication_password }}"
+
+    - name: Copy pg_hba.conf for slave
+      copy:
+        src: pg_hba.conf
+        dest: /etc/postgresql/15/main/pg_hba.conf
+        owner: postgres
+        group: postgres
+        mode: '0644'
+
+    - name: Configure postgresql.conf for slave
+      template:
+        src: config-postgresql/postgresql.conf.j2
+        dest: /etc/postgresql/15/main/postgresql.conf
+        owner: postgres
+        group: postgres
+        mode: '0644'
+      vars:
+        server_role: "slave"
+        master_ip: "{{ master_ip }}"
+
+    - name: Create standby.signal
+      file:
+        path: /var/lib/postgresql/15/main/standby.signal
+        state: touch
+        owner: postgres
+        group: postgres
+        mode: '0644'
+
+    - name: Start PostgreSQL
+      systemd:
+        name: postgresql
+        state: started
+        enabled: yes
+
+- name: Deploy Telegram Bot
+  hosts: bot
+  become: yes
+  vars:
+    github_repo: "https://github.com/ваш_username/devops_bot.git"
+    master_ip: "{{ hostvars['master']['ansible_default_ipv4']['address'] }}"
+    slave_ip: "{{ hostvars['slave']['ansible_default_ipv4']['address'] }}"
+    bot_token: "8795991480:AAHpZNNoXQxAzDO5UMwAT3GAMVtA4Uetapc"
+  tasks:
+    - name: Install Python packages
+      apt:
+        name:
+          - python3
+          - python3-pip
+          - python3-venv
+          - git
+          - postgresql-client
+        state: present
+
+    - name: Create bot directory
+      file:
+        path: /opt/telegram_bot
+        state: directory
+        mode: '0755'
+
+    - name: Clone repository
+      git:
+        repo: "{{ github_repo }}"
+        dest: /opt/telegram_bot
+        branch: docker
+        force: yes
+
+    - name: Create virtual environment
+      command:
+        cmd: python3 -m venv venv
+        chdir: /opt/telegram_bot
+      args:
+        creates: /opt/telegram_bot/venv/bin/python
+
+    - name: Install requirements
+      pip:
+        requirements: /opt/telegram_bot/bot/requirements.txt
+        virtualenv: /opt/telegram_bot/venv
+
+    - name: Create .env file
+      copy:
+        dest: /opt/telegram_bot/.env
+        content: |
+          TOKEN={{ bot_token }}
+          DB_HOST={{ master_ip }}
+          DB_PORT=5432
+          DB_USER=app_user
+          DB_PASSWORD=app_pass
+          DB_DATABASE=testdb
+          DB_REPL_HOST={{ slave_ip }}
+          DB_REPL_PORT=5432
+          DB_REPL_USER=app_user
+          DB_REPL_PASSWORD=app_pass
+          DB_REPL_DATABASE=testdb
+        mode: '0644'
+
+    - name: Create systemd service
+      copy:
+        dest: /etc/systemd/system/telegram-bot.service
+        content: |
+          [Unit]
+          Description=Telegram Bot Service
+          After=network.target postgresql.service
+
+          [Service]
+          Type=simple
+          User=ubuntu
+          WorkingDirectory=/opt/telegram_bot
+          ExecStart=/opt/telegram_bot/venv/bin/python /opt/telegram_bot/bot/bot.py
+          Restart=always
+          RestartSec=10
+          StandardOutput=journal
+          StandardError=journal
+
+          [Install]
+          WantedBy=multi-user.target
+        mode: '0644'
+
+    - name: Start and enable bot service
+      systemd:
+        name: telegram-bot
+        state: restarted
+        enabled: yes
+        daemon_reload: yes
+
+    - name: Check bot status
+      systemd:
+        name: telegram-bot
+        state: started
+      register: service_status
+
+    - name: Display bot status
+      debug:
+        msg: "Bot service is {{ service_status.status.ActiveState }}"
+EOF

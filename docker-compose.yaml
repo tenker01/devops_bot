@@ -1,0 +1,60 @@
+services:
+  db_master:
+    build: ./db
+    container_name: postgres_master
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: rootpass
+      POSTGRES_USER: root
+      POSTGRES_DB: testdb
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_master_data:/var/lib/postgresql/data
+    networks:
+      - app_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U root"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  db_slave:
+    build: ./db_repl
+    container_name: postgres_slave
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: rootpass
+      POSTGRES_USER: root
+      POSTGRES_DB: testdb
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_slave_data:/var/lib/postgresql/data
+    networks:
+      - app_network
+    depends_on:
+      db_master:
+        condition: service_healthy
+
+  telegram_bot:
+    build: ./bot
+    container_name: telegram_bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    depends_on:
+      db_slave:
+        condition: service_healthy
+      db_master:
+        condition: service_healthy
+    networks:
+      - app_network
+
+networks:
+  app_network:
+    driver: bridge
+
+volumes:
+  postgres_master_data:
+  postgres_slave_data:

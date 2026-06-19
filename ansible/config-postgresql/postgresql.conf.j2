@@ -1,0 +1,27 @@
+cat > ~/Desktop/devops_bot/ansible/config-postgresql/postgresql.conf.j2 << 'EOF'
+# PostgreSQL configuration file
+# Managed by Ansible
+
+data_directory = '/var/lib/postgresql/15/main'
+hba_file = '/etc/postgresql/15/main/pg_hba.conf'
+ident_file = '/etc/postgresql/15/main/pg_ident.conf'
+
+listen_addresses = '*'
+port = 5432
+max_connections = 100
+
+shared_buffers = 128MB
+dynamic_shared_memory_type = posix
+max_wal_size = 1GB
+min_wal_size = 80MB
+log_line_prefix = '%m [%p] %q%u@%d '
+
+{% if server_role == 'master' %}
+wal_level = replica
+max_wal_senders = 10
+wal_keep_size = 64MB
+{% else %}
+primary_conninfo = 'host={{ master_ip }} port=5432 user=replicator password=repl_pass'
+hot_standby = on
+{% endif %}
+EOF
